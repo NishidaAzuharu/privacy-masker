@@ -1,5 +1,6 @@
 import pytest
 
+from privacy_masker import EntityResolver
 from privacy_masker.detectors import RegexDetector
 
 
@@ -103,3 +104,54 @@ def test_ip_before_period_and_my_number_with_spaces():
 
 def test_postal_code_fullwidth_hyphen():
     assert _types("〒３２１－０９５３ 栃木県", "POSTAL_CODE") == ["〒３２１－０９５３"]
+
+
+@pytest.mark.parametrize("prefix, number, suffix", [
+    ("連絡先: ", "090(1234)5678", ""),
+    ("電話は", "03(1234)5678", "です。"),
+    ("電話：", "０９０（１２３４）５６７８", "\n次の行"),
+    ("電話 ", "03 (1234) 5678", ""),
+    ("電話　", "０９０　（１２３４）　−５６７８", "です。"),
+    ("電話 ", "03(1234)- 5678", ""),
+    ("代表: ", "(03)1234-5678", ""),
+    ("代表: ", "03-1234-5678", ""),
+])
+def test_phone_number_span(prefix, number, suffix):
+    text = prefix + number + suffix
+    entities = RegexDetector.default_ja().detect(text)
+    assert [(e.start, e.end, e.score) for e in entities if e.entity_type == "PHONE_NUMBER"] == [
+        (len(prefix), len(prefix) + len(number), 1.0),
+    ]
+
+
+@pytest.mark.parametrize("prefix, code, suffix, score", [
+    ("郵便番号: ", "1600023", "", 0.9),
+    ("郵便番号（送付先）：", "１６０００２３", "\n次の行", 0.9),
+    ("配送先 ", "〒1600023", "", 1.0),
+    ("配送先：", "〒　１６０００２３", "です。", 1.0),
+    ("配送先 ", "1600023", "（〒）", 0.9),
+    ("配送先 ", "〒160-0023", "", 1.0),
+    ("郵便番号: ", "160-0023", "", 1.0),
+])
+def test_postal_code_span(prefix, code, suffix, score):
+    text = prefix + code + suffix
+    entities = RegexDetector.default_ja().detect(text)
+    assert [(e.start, e.end, e.score) for e in entities if e.entity_type == "POSTAL_CODE"] == [
+        (len(prefix), len(prefix) + len(code), score),
+    ]
+
+
+@pytest.mark.parametrize("prefix, number, detected_types, resolved_type", [
+    ("郵便番号: ", "1600023", {"POSTAL_CODE"}, "POSTAL_CODE"),
+    ("普通口座 ", "1234567", {"BANK_ACCOUNT"}, "BANK_ACCOUNT"),
+    ("普通口座／郵便番号: ", "1600023", {"POSTAL_CODE", "BANK_ACCOUNT"}, "BANK_ACCOUNT"),
+])
+def test_seven_digit_number_resolution(prefix, number, detected_types, resolved_type):
+    text = prefix + number
+    entities = RegexDetector.default_ja().detect(text)
+    assert {(e.entity_type, e.start, e.end, e.score) for e in entities} == {
+        (entity_type, len(prefix), len(text), 0.9) for entity_type in detected_types
+    }
+    assert [(e.entity_type, e.start, e.end) for e in EntityResolver().resolve(entities)] == [
+        (resolved_type, len(prefix), len(text)),
+    ]

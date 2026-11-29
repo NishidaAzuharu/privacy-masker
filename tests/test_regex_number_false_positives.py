@@ -112,3 +112,36 @@ def test_numbers_inside_url_or_email_are_absorbed(text, expected, types):
 def test_number_inside_url_is_still_detected_by_the_regex_itself():
     # 吸収は EntityResolver の仕事（検出器は ?card= の 16 桁を CREDIT_CARD として返す）
     assert [v for v, _ in found("https://example.com/?card=4111111111111111", "CREDIT_CARD")] == ["4111111111111111"]
+
+
+@pytest.mark.parametrize("text", [
+    "03(12)345",
+    "03(123)4567",
+    "0488(1234)5678",
+    "090(12345)67890",
+    "1090(1234)5678",
+    "090(1234)56789",
+    "12-090(1234)5678",
+    "090(1234)5678-1",
+    "12(3456)7890",
+    "f(1234)5678",
+    "型番 X090(1234)5678",
+    "090  (1234)5678",
+    "090(1234)  5678",
+])
+def test_phone_with_parenthesized_middle_rejects_invalid_numbers(text):
+    assert found(text, "PHONE_NUMBER") == []
+
+
+@pytest.mark.parametrize("text", [
+    "注文番号 1234567",
+    "在庫 1234567 個",
+    "郵便番号: 12345678",
+    "〒 12345678",
+    "郵便番号は別の欄に記載しました。受付 1234567",
+    "郵便番号: 12-1234567",
+    "郵便番号: 1234567-12",
+    "〒1234567-12",
+])
+def test_unhyphenated_postal_code_rejects_unrelated_digits(text):
+    assert found(text, "POSTAL_CODE") == []

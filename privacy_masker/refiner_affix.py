@@ -5,10 +5,11 @@ NER は「水戸データセンター」「浦和サービスセンター」「�
 検出して種別語尾を落とすことがある（11 ジャンル OOD 評価で FACILITY/ORG の危険見逃しの主因）。
 本モジュールは ORG / FACILITY / LOCATION のスパンに**隣接する**種別語尾（センター・病院・支店・駅・
 株式会社 …）と法人格・施設種別のプレフィックス（社会福祉法人・医療法人・特別養護老人ホーム …）を
-スパンに取り込む。
+スパンに取り込む。ORG には外国の法人格の語尾も取り込む。
 
 安全性: スパンを外側に広げるだけで PII の文字を落とすことはない（過剰マスク側）。
-他のエンティティとは重ならないように、隣接エンティティの境界で拡張を止める。
+隣接エンティティの境界で拡張を止める。法人格の語尾を追加する範囲に完全に含まれる
+ORG / FACILITY / LOCATION は断片として吸収する。
 PERSON は対象外（「田中クリニック」の田中が PERSON なら型が違うため触らない）。
 """
 from __future__ import annotations
@@ -44,7 +45,7 @@ DEFAULT_SUFFIXES: tuple[str, ...] = (
     # 組織単位・団体
     "事務局", "委員会", "協議会", "協会", "連合会", "組合", "財団", "機構", "本部", "支部",
     # 法人格・企業種別（末尾）
-    "株式会社", "有限会社", "合同会社", "合資会社", "ホールディングス", "グループ", "商事", "工業",
+    "株式会社", "有限会社", "合同会社", "合資会社", "合名会社", "ホールディングス", "グループ", "商事", "工業",
     "電機", "建設", "運輸", "物産", "印刷", "薬品", "興産", "産業", "通信", "不動産", "食品", "化学",
     "製薬", "自動車", "電力", "鉄道", "電鉄", "航空", "海運", "証券", "保険", "出版", "新聞社", "放送",
     # カタカナ企業語（連鎖で取り込む: 琉伸→メディカル→サポート）
@@ -59,8 +60,19 @@ DEFAULT_PREFIXES: tuple[str, ...] = (
     "社会福祉法人", "医療法人社団", "医療法人財団", "医療法人", "学校法人", "一般社団法人", "一般財団法人",
     "公益社団法人", "公益財団法人", "特定非営利活動法人", "NPO法人", "ＮＰＯ法人", "独立行政法人",
     "地方独立行政法人", "国立大学法人", "宗教法人", "税理士法人", "弁護士法人", "司法書士法人", "監査法人",
-    "株式会社", "有限会社", "合同会社", "合資会社",
+    "株式会社", "有限会社", "合同会社", "合資会社", "合名会社",
 )
+# 法人格の語尾。英字の大文字・小文字は区別しない。照合後に右側の英数字を確認する。
+DEFAULT_LEGAL_SUFFIX_PATTERNS: tuple[str, ...] = tuple(
+    rf"(?ai:{pattern})" for pattern in (
+        r"Co\.?,?[ 　]?Ltd\.?", r"Pte\.?[ 　]Ltd\.?", r"Pty[ 　]Ltd\.?",
+        r"Incorporated", r"Corporation", r"Limited", r"GmbH",
+        r"Ltd\.?", r"Inc\.?", r"Corp\.?", r"L\.?L\.?C\.?", r"LLP\.?", r"PLC\.?", r"K\.?K\.?",
+        "股份有限公司", "有限公司",
+    )
+)
+_ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+_LEGAL_SUFFIX_CONTINUATION_RE = re.compile(r"[A-Za-z0-9Ａ-Ｚａ-ｚ０-９]")
 # 行政区画の 1 文字語尾（名古屋→名古屋市、青葉→青葉区）
 DEFAULT_ADMIN_SUFFIX_CHARS = "都道府県市区町村郡"
 # 数字を含む語尾（部屋・階・号館）。「サンモールビル別館302号室」の 302号室 を取り込む。
@@ -101,7 +113,7 @@ DEFAULT_ROOM_TAIL_PATTERNS: tuple[str, ...] = (
     r"[ 　][0-9０-９]{3,4}(?:号室)?" + _NOT_COUNTER,
 )
 DEFAULT_ADDRESS_TYPES: tuple[str, ...] = ("ADDRESS", "LOCATION")   # 直結の番地はどちらにも、空白＋部屋番号は ADDRESS だけ
-_PREFIX_GAP_CHARS = " 　"  # 「株式会社 琉伸」のような法人格と名称の間の空白 1 個を許容
+_AFFIX_GAP_CHARS = " 　"  # 法人格と名称の間の空白 1 個を許容
 # 住所の末尾に電話番号を吸い込まない。「栄浜2-14-9　047-000-0000」（架空）は 空白＋3〜4 桁 が部屋番号の
 # パターンに合い、続く「-000-0000」を番地の連鎖として 2 段で取り込んでいた（2026-09-14 に実測した形。例は架空）。
 # 取り込んだ数字列の直後が ハイフン＋数字 なら電話番号の途中なので取らない。
@@ -129,6 +141,8 @@ class AffixExpander:
         location_suffixes: Sequence[str] = DEFAULT_LOCATION_SUFFIXES,
         numeric_suffix_types: Sequence[str] = DEFAULT_NUMERIC_SUFFIX_TYPES,
         max_tail_digits: int = DEFAULT_MAX_TAIL_DIGITS,
+        legal_suffix_patterns: Sequence[str] = DEFAULT_LEGAL_SUFFIX_PATTERNS,
+        legal_suffix_types: Sequence[str] = ("ORG",),
     ) -> None:
         self.suffixes = tuple(sorted(set(suffixes), key=len, reverse=True))
         self.location_suffixes = tuple(sorted(set(location_suffixes), key=len, reverse=True))
@@ -137,6 +151,8 @@ class AffixExpander:
             raise ValueError("max_tail_digits must be >= 1")
         self.max_tail_digits = max_tail_digits
         self._suffix_patterns = tuple(re.compile(p) for p in suffix_patterns)
+        self._legal_suffix_patterns = tuple(re.compile(p) for p in legal_suffix_patterns)
+        self.legal_suffix_types = frozenset(legal_suffix_types)
         self.address_types = frozenset(address_types)
         self._address_tail = tuple(re.compile(p) for p in address_tail_patterns)
         self._location_tail = tuple(re.compile(p) for p in location_tail_patterns)
@@ -148,28 +164,22 @@ class AffixExpander:
         self.max_added_chars = max_added_chars
 
     def expand(self, text: str, entities: Iterable[Entity]) -> list[Entity]:
-        ents = sorted(entities, key=lambda x: (x.start, x.end))
+        # 同じ位置の同型スパンはスコアの高い検出から補正する。
+        ents = sorted(entities, key=lambda x: (
+            x.start, x.end, x.entity_type, -x.score, x.source, x.vector is not None, x.vector or b"",
+        ))
+        active = dict(enumerate(ents))
         out: list[Entity] = []
-        for i, ent in enumerate(ents):
-            if ent.entity_type not in self.types and ent.entity_type not in self.address_types:
-                out.append(ent)
-                continue
-            # 他エンティティ（型を問わず）とは重ねない
-            left_limit = max((x.end for x in ents if x is not ent and x.end <= ent.start), default=0)
-            right_limit = min((x.start for x in ents if x is not ent and x.start >= ent.end), default=len(text))
-            if ent.entity_type in self.types:
-                s, e = self._expand_one(text, ent, left_limit, right_limit)
-            else:
-                s, e = ent.start, ent.end
-            if ent.entity_type in self.address_types:
-                e = self._expand_address_tail(text, ent.entity_type, s, e, right_limit)
-            out.append(ent if (s, e) == (ent.start, ent.end)
-                       else dataclasses.replace(ent, start=s, end=e))
+        previous_end = 0
+        for i in range(len(ents)):
+            if i in active:
+                result = self._expand_one(text, i, active, previous_end)
+                out.append(result)
+                previous_end = max(previous_end, result.end)
         return out
 
-    def _expand_address_tail(self, text: str, etype: str, s: int, e: int, right_limit: int) -> int:
-        """住所の末尾（番地・号室・建物名の後の部屋番号）を取り込む。予算は max_added_chars。"""
-        budget = self.max_added_chars
+    def _expand_address_tail(self, text: str, etype: str, s: int, e: int, right_limit: int, budget: int) -> int:
+        """住所の末尾（番地・号室・建物名の後の部屋番号）を予算内で取り込む。"""
         e0 = e
         for _ in range(self.max_steps):
             grew = False
@@ -195,36 +205,84 @@ class AffixExpander:
             return e0
         return e
 
-    def _expand_one(self, text: str, ent: Entity, left_limit: int, right_limit: int) -> tuple[int, int]:
+    def _expand_legal_suffix(self, text: str, s: int, e: int, budget: int, active: dict[int, Entity]) -> int:
+        """最長の法人格に広げられる場合だけ、追加範囲に収まる断片を除去する。"""
+        if not self._legal_suffix_patterns or budget <= 0 or e >= len(text):
+            return e
+        starts = [e + 1 if text[e] in _AFFIX_GAP_CHARS else e]
+        starts.extend(k for k in range(s + 1, e) if not _ASCII_ALNUM_RE.match(text, k - 1))
+        best_end = e
+        best_length = 0
+        for k in starts:
+            if k >= len(text) or text[k].isspace():
+                continue
+            for pat in self._legal_suffix_patterns:
+                m = pat.match(text, k)
+                if not m or m.end() <= e or _LEGAL_SUFFIX_CONTINUATION_RE.match(text, m.end()):
+                    continue
+                length = m.end() - k
+                if (length, m.end()) > (best_length, best_end):
+                    best_length, best_end = length, m.end()
+        if best_end == e or best_end - e > budget:
+            return e
+
+        fragments = []
+        for i, other in active.items():
+            if other.start < best_end and e < other.end:
+                if other.start < e or other.end > best_end or other.entity_type not in self.types:
+                    return e
+                fragments.append(i)
+        for i in fragments:
+            del active[i]
+        return best_end
+
+    def _expand_one(self, text: str, i: int, active: dict[int, Entity], previous_end: int) -> Entity:
+        ent = active[i]
+        etype = ent.entity_type
+        if etype not in self.types and etype not in self.address_types:
+            return ent
+
         s, e = ent.start, ent.end
+        left_limit = max((x.end for j, x in active.items() if j != i and x.end <= s), default=0)
+        right_limit = min((x.start for j, x in active.items() if j != i and x.start >= e), default=len(text))
         budget = self.max_added_chars
+        legal_added = False
         # 地名には企業の種別語尾を付けない（鳥取市|支社 は別の実体）。数字付き語尾は指定した型だけ
-        suffixes = self.location_suffixes if ent.entity_type == "LOCATION" else self.suffixes
-        numeric_patterns = self._suffix_patterns if ent.entity_type in self.numeric_suffix_types else ()
-        for _ in range(self.max_steps):
+        suffixes = self.location_suffixes if etype == "LOCATION" else self.suffixes
+        numeric_patterns = self._suffix_patterns if etype in self.numeric_suffix_types else ()
+        for _ in range(self.max_steps if etype in self.types else 0):
             grew = False
-            # 右: 種別語尾
-            for suf in suffixes:
-                n = len(suf)
-                if n <= budget and e + n <= right_limit and text.startswith(suf, e):
-                    e += n
-                    budget -= n
-                    grew = True
-                    break
-            else:
-                if (budget >= 1 and e < right_limit and text[e] in self.admin_suffix_chars
-                        and text[e - 1] not in self.admin_suffix_chars):
-                    e += 1
-                    budget -= 1
-                    grew = True
+            # 右: 法人格の語尾、そのほかの種別語尾
+            # 左から処理済みのスパンが e を越えていれば追加範囲に重なる。
+            if etype in self.legal_suffix_types and previous_end <= e:
+                legal_end = self._expand_legal_suffix(text, s, e, budget, active)
+                if legal_end > e:
+                    budget -= legal_end - e
+                    e = legal_end
+                    right_limit = min((x.start for x in active.values() if x.start >= e), default=len(text))
+                    legal_added = grew = True
+            if not grew:
+                for suf in suffixes:
+                    n = len(suf)
+                    if n <= budget and e + n <= right_limit and text.startswith(suf, e):
+                        e += n
+                        budget -= n
+                        grew = True
+                        break
                 else:
-                    for pat in numeric_patterns:   # 302号室・3階・A棟 等（numeric_suffix_types の型だけ）
-                        m = pat.match(text, e, right_limit)
-                        if m and m.end() > e and (m.end() - e) <= budget:
-                            budget -= m.end() - e
-                            e = m.end()
-                            grew = True
-                            break
+                    if (budget >= 1 and e < right_limit and text[e] in self.admin_suffix_chars
+                            and text[e - 1] not in self.admin_suffix_chars):
+                        e += 1
+                        budget -= 1
+                        grew = True
+                    else:
+                        for pat in numeric_patterns:   # 302号室・3階・A棟 等（numeric_suffix_types の型だけ）
+                            m = pat.match(text, e, right_limit)
+                            if m and m.end() > e and (m.end() - e) <= budget:
+                                budget -= m.end() - e
+                                e = m.end()
+                                grew = True
+                                break
             # 左: 法人格・施設種別プレフィックス（空白 1 個を挟んでもよい）
             for pre in self.prefixes:
                 n = len(pre)
@@ -232,7 +290,7 @@ class AffixExpander:
                     start = s - n - gap
                     if start < left_limit or n + gap > budget:
                         continue
-                    if gap and text[s - 1] not in _PREFIX_GAP_CHARS:
+                    if gap and text[s - 1] not in _AFFIX_GAP_CHARS:
                         continue
                     if text.startswith(pre, start):
                         s = start
@@ -243,4 +301,11 @@ class AffixExpander:
                     break
             if not grew:
                 break
-        return s, e
+        if etype in self.address_types:
+            e = self._expand_address_tail(text, etype, s, e, right_limit,
+                                          budget if legal_added else self.max_added_chars)
+        result = ent if (s, e) == (ent.start, ent.end) else dataclasses.replace(ent, start=s, end=e)
+        if legal_added:
+            # 後続の補正では、吸収後のスパンを境界として使う。
+            active[i] = result
+        return result

@@ -70,6 +70,10 @@ class RegexDetector:
                 # 国内電話（ハイフンは全角・半角・U+2010・U+2212 を許容。\d は全角数字にも一致する）
                 RegexPattern("PHONE_NUMBER", re.compile(
                     rf"(?<![\d{_HY}])(?:[0０]\d{{1,4}}{_H}\d{{1,4}}{_H}\d{{3,4}}|[(（][0０]\d{{1,4}}[)）]\s?\d{{1,4}}{_H}?\d{{3,4}}|[0０]\d{{9,10}})(?![\d{_HY}])")),
+                # 市内局番を括弧で囲む表記（090(1234)5678）。英字に直結する型番は除く。
+                RegexPattern("PHONE_NUMBER", re.compile(
+                    rf"(?<![\dA-Za-z{_HY}])[0０]\d{{1,4}}[ 　]?[(（]\d{{1,4}}[)）]"
+                    rf"(?:[ 　]?{_H}?|{_H}[ 　])\d{{3,4}}(?![\d{_HY}])"), _domestic_phone_ok),
                 # 空白区切り・「の」区切り（読み上げ・書き起こし）: 桁数 10〜11 のものだけ
                 RegexPattern("PHONE_NUMBER", re.compile(
                     rf"(?<![\d{_HY}])[0０]\d{{1,4}}(?:[ 　]\d{{1,4}}[ 　]|の\d{{1,4}}の)\d{{3,4}}(?![\d{_HY}])(?![ 　]\d)"), _domestic_phone_ok),
@@ -78,6 +82,10 @@ class RegexDetector:
                     rf"(?<![\d{_HY}+])\+\d{{1,3}}(?:[ {_HY}]?\(0\))?(?:[ {_HY}]?\d{{1,4}}){{2,5}}(?![\d{_HY}])"), _intl_phone_ok),
                 RegexPattern("POSTAL_CODE", re.compile(
                     rf"〒\s?\d{{3}}{_H}\d{{4}}|(?<![\d{_HY}])\d{{3}}{_H}\d{{4}}(?![\d{_HY}])")),
+                RegexPattern("POSTAL_CODE", re.compile(rf"〒\s?\d{{7}}(?![\d{_HY}])")),
+                # 〒付きで検出する範囲は除き、7 桁単独の場合は近くの文脈語を必須にする。
+                RegexPattern("POSTAL_CODE", re.compile(rf"(?<!〒)(?<!〒\s)(?<![\d{_HY}])\d{{7}}(?![\d{_HY}])"),
+                             score=0.0, context=("郵便番号", "〒"), context_score=0.9, context_window=12, require_context=True),
                 # カード番号: 主要ブランドの先頭桁（_CARD_IIN）+ Luhn。URL のパスや型番の一部（/4111…・ID_4111…）は境界で弾く。
                 # 検査数字が合うだけなら CHECKSUM_ONLY_SCORE、前後にカード・クレジット等の文脈語があれば 1.0（score_threshold で選べる）
                 RegexPattern("CREDIT_CARD", re.compile(

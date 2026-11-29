@@ -229,3 +229,143 @@ def test_address_tail_digit_budget():
 ])
 def test_address_tail_not_expanded(text, etype, detected):
     assert expanded(text, [E(etype, text, detected)]) == [detected]
+
+
+@pytest.mark.parametrize("name, detected, fragments", [
+    ("露凪トレードCo., Ltd", "露凪トレードCo.,", ()),
+    ("露凪トレードCo.,Ltd.", "露凪トレードCo.,L", ()),
+    ("霧穂パートナーズ Pte. Ltd.", "霧穂パートナーズ", (("ORG", "Pte. Ltd"),)),
+    ("霧穂パートナーズ Pte. Ltd.", "霧穂パートナーズ", (("ORG", "te."),)),
+    ("霞舟ロジスティクス Pty Ltd", "霞舟ロジスティクス", (("ORG", "Pty"), ("ORG", "td"))),
+    ("銀汐プロパティ 有限公司", "銀汐プロパティ", ()),
+    ("銀汐プロパティ 有限公司", "銀汐プロパティ", (("ORG", "限公司"),)),
+    ("銀汐プロパティ股份有限公司", "銀汐プロパティ股份有", (("LOCATION", "限公司"),)),
+    ("銀汐プロパティ　有限公司", "銀汐プロパティ", (("FACILITY", "有限公司"),)),
+])
+def test_legal_suffix_expansion_and_fragment_absorption(name, detected, fragments):
+    text = f"取引先は{name}です。"
+    org = E("ORG", text, detected, score=0.77)
+    entities = [org, *(E(etype, text, fragment) for etype, fragment in fragments)]
+    expected = E("ORG", text, name, score=org.score)
+    expander = AffixExpander()
+    assert expander.expand(text, entities) == [expected]
+    assert expander.expand(text, reversed(entities)) == [expected]
+
+
+@pytest.mark.parametrize("suffix", [
+    "Co., Ltd.", "Co.,Ltd.", "Co. Ltd", "Co Ltd", "Ltd.", "Limited", "Inc.",
+    "Incorporated", "Corp.", "Corporation", "LLC", "L.L.C.", "LLP", "PLC",
+    "Pte. Ltd.", "Pte Ltd", "Pty Ltd", "GmbH", "K.K.", "KK", "股份有限公司", "有限公司",
+])
+def test_legal_suffix_spellings(suffix):
+    for spelling in (suffix, suffix.upper()):
+        name = "蒼灯商販" + spelling
+        text = f"納入先は{name}です。"
+        assert AffixExpander().expand(text, [E("ORG", text, "蒼灯商販")]) == [E("ORG", text, name)]
+
+
+@pytest.mark.parametrize("tail", ["Incheon", "Corporate", " Ltdx", " Ltd8", " Ltd.8", " Ltd８",
+                                 "  Ltd.", "　 Ltd.", "\nLtd.", " \nLtd."])
+def test_legal_suffix_rejects_word_continuations_and_larger_gaps(tail):
+    text = f"取引先は霧穂技研{tail}です。"
+    org = E("ORG", text, "霧穂技研")
+    assert AffixExpander().expand(text, [org]) == [org]
+
+
+@pytest.mark.parametrize("detected", ["霧穂XIn", "霧穂7In", "In"])
+def test_partial_legal_suffix_requires_an_internal_word_start(detected):
+    text = f"納入先は{detected}c.です。"
+    org = E("ORG", text, detected)
+    assert AffixExpander().expand(text, [org]) == [org]
+
+
+@pytest.mark.parametrize("etype", ["PERSON", "FACILITY", "LOCATION"])
+def test_legal_suffix_expands_only_org_by_default(etype):
+    text = "窓口は霧穂技研 Ltd.です。"
+    entity = E(etype, text, "霧穂技研")
+    assert AffixExpander().expand(text, [entity]) == [entity]
+
+
+@pytest.mark.parametrize("etype, surface", [
+    ("PERSON", "te."), ("EMAIL", "Ltd"), ("ORG", "Ltd.担当"), ("FACILITY", "穂技研 Pte"),
+])
+def test_legal_suffix_rejects_overlaps_with_protected_or_protruding_entities(etype, surface):
+    text = "霧穂技研 Pte. Ltd.担当へ"
+    org = E("ORG", text, "霧穂技研")
+    other = E(etype, text, surface)
+    assert AffixExpander().expand(text, [other, org]) == [org, other]
+
+
+def test_legal_suffix_does_not_expand_absorbed_fragments():
+    text = "取引先は銀汐技研 Pte. Ltd.支社です。"
+    org = E("ORG", text, "銀汐技研")
+    fragment = E("ORG", text, "Ltd.")
+    assert AffixExpander(max_steps=1).expand(text, [fragment, org]) == [
+        E("ORG", text, "銀汐技研 Pte. Ltd."),
+    ]
+
+
+def test_legal_suffix_shares_budget_with_other_affixes():
+    text = "取引先は合名会社 霧穂システム Ltd.支社です。"
+    org = E("ORG", text, "霧穂")
+    fragment = E("ORG", text, "td")
+    assert AffixExpander(max_added_chars=16).expand(text, [fragment, org]) == [
+        E("ORG", text, "合名会社 霧穂システム Ltd.支社"),
+    ]
+    assert AffixExpander(max_added_chars=13).expand(text, [fragment, org]) == [
+        E("ORG", text, "合名会社 霧穂システム"), fragment,
+    ]
+
+
+def test_legal_suffix_does_not_absorb_fragments_over_budget():
+    text = "取引先は霧穂技研 Co., Ltd.です。"
+    org = E("ORG", text, "霧穂技研")
+    fragment = E("ORG", text, "Ltd")
+    assert AffixExpander(max_added_chars=9).expand(text, [fragment, org]) == [org, fragment]
+
+
+def test_legal_suffix_tries_the_longest_match_before_checking_overlap():
+    text = "霧穂技研 Ltd.担当へ"
+    org = E("ORG", text, "霧穂技研")
+    period = E("PERSON", text, ".")
+    expander = AffixExpander(legal_suffix_patterns=(r"Ltd", r"Ltd\."))
+    assert expander.expand(text, [period, org]) == [org, period]
+
+
+def test_legal_suffix_respects_a_preceding_entity_expanded_by_a_literal_suffix():
+    text = "蒼灯霧合名会社です。"
+    facility = E("FACILITY", text, "蒼灯霧")
+    org = E("ORG", text, "霧合")
+    expander = AffixExpander(legal_suffix_patterns=("合名会社",))
+    assert expander.expand(text, [org, facility]) == [
+        E("FACILITY", text, "蒼灯霧合名会社"), org,
+    ]
+
+
+@pytest.mark.parametrize("name", ["霞舟機材合名会社", "合名会社霞舟機材"])
+def test_gomei_kaisha_is_an_affix(name):
+    text = f"取引先は{name}です。"
+    assert AffixExpander().expand(text, [E("ORG", text, "霞舟機材")]) == [E("ORG", text, name)]
+
+
+@pytest.mark.parametrize("options", [{"legal_suffix_patterns": ()}, {"legal_suffix_types": ()}])
+def test_legal_suffix_expansion_can_be_disabled(options):
+    text = "取引先は銀汐技研 Ltd.です。"
+    org = E("ORG", text, "銀汐技研")
+    fragment = E("ORG", text, "Ltd")
+    assert AffixExpander(**options).expand(text, [fragment, org]) == [org, fragment]
+
+
+def test_legal_suffix_patterns_and_types_can_be_configured():
+    text = "取引先は霧穂技研 Assoc.です。"
+    facility = E("FACILITY", text, "霧穂技研")
+    expander = AffixExpander(legal_suffix_patterns=(r"Assoc\.?",), legal_suffix_types=("FACILITY",))
+    assert expander.expand(text, [facility]) == [E("FACILITY", text, "霧穂技研 Assoc.")]
+
+
+def test_engine_masks_org_with_legal_suffix_fragments():
+    text = "納入先は霧穂技研 Pte. Ltd.です。"
+    entities = [E("ORG", text, "霧穂技研"), E("ORG", text, "te.")]
+    engine = PrivacyEngine(detectors=[FakeDetector(entities)],
+                           policy=Policy(default=Tokenize(strategy="sequential")))
+    assert engine.transform(text).text == "納入先は<ORG_001>です。"
