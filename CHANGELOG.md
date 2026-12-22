@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.0 - 2026-12-23
 
 - **配布モデルの重みを更新**: Hugging Face Hub の `az225/privacy-masker-ja-pii-ner-30m` の重みを差し替えた（日本語版 Wikipedia の段落をラベルなしで加えた学習と、8 回の学習の重みの平均）。
   役割ヘッドも新しい encoder に合わせて学習し直した。過剰マスクが減る一方、短い漢字の名前やカタカナの地名・施設名の見逃しが少し増える（README「評価」の表）。
