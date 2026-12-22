@@ -4,10 +4,11 @@
   2. 固定 OOD 11 ジャンル（eval_ood_dashboard.py と同じ集計）
   3. 分布内（学習検証分割: wiki / 手テンプレ合成 / LLM テンプレ合成）
   4. 外部（GSD-NE test / OpenPII-JA holdout、変換済みの gold）
-すべて本番設定（NER + 正規表現 + MorphologicalRefiner）。結果は Markdown 表で標準出力と --out に保存。
+モデル評価の既定は本番設定（NER + 正規表現 + SpanFilter + MorphologicalRefiner）。
+SpanFilter は Refiner の前後に適用し、--no-span-filter で無効にできる。結果は Markdown 表で標準出力と --out に保存。
 
 usage（リポジトリ直下で）:
-  PYTHONPATH=. .venv/bin/python tools/eval_all.py <model_dir または Hub ID> [<model_dir または Hub ID> ...] [--out report.md] [--skip-stress]
+  PYTHONPATH=. .venv/bin/python tools/eval_all.py <model_dir または Hub ID> [<model_dir または Hub ID> ...] [--out report.md] [--skip-stress] [--no-span-filter]
 
 モデルはローカルのモデルフォルダか Hugging Face Hub のリポジトリ ID（owner/name）。"表示名=パス" で表に出す名前を指定できる。
 データフォルダ（PRIVACY_MASKER_DRIVE_DIR）に学習済みモデルを持っている場合は diff_danger.PATHS の登録名も使える。
@@ -31,6 +32,8 @@ from privacy_masker.detectors import (  # noqa: E402
     CharHeadNerDetector, HandleDetector, RegexDetector, TransformersNerDetector,
 )
 from privacy_masker.refiner_janome import MorphologicalRefiner  # noqa: E402
+from privacy_masker.span_filter import SpanFilter, _DEPARTMENT_TYPES, _trim_department  # noqa: E402
+from privacy_masker.types import Entity  # noqa: E402
 
 GD = drive_dir(require=False)   # import 時は止めない（tests が import する）。存在確認は main() の冒頭で行う
 LABELS = ("PERSON", "ADDRESS", "ORG", "FACILITY", "LOCATION")
@@ -40,6 +43,30 @@ IGNORE_CHARS = frozenset(" \u3000\t\r\n・,.、。")
 
 def gold_span(text, s, e):
     return {i for i in range(s, e) if text[i] not in IGNORE_CHARS} or set(range(s, e))
+
+
+def adjust_department_gold(docs, span_filter: SpanFilter | None):
+    """調整後の文書と（除外、範囲を変更）の件数を返す。調整が無効なら件数は None。"""
+    if span_filter is None or not span_filter.keep_departments:
+        return docs, None
+
+    adjusted = []
+    removed = trimmed = 0
+    for doc in docs:
+        entities = []
+        for span in doc["entities"]:
+            start, end, label = span
+            if label in _DEPARTMENT_TYPES:
+                entity = _trim_department(doc["text"], Entity(label, start, end, 1.0))
+                if entity is None:
+                    removed += 1
+                    continue
+                if (entity.start, entity.end) != (start, end):
+                    span = (entity.start, entity.end, label)
+                    trimmed += 1
+            entities.append(span)
+        adjusted.append({**doc, "entities": entities})
+    return adjusted, (removed, trimmed)
 
 
 def model_path(tag: str) -> str:
@@ -57,13 +84,23 @@ def build_detector(path: str, device: str = "cpu"):
     return TransformersNerDetector(model=path, device=device), "token"
 
 
-def score(docs, preds, ref, rx, use_neutral=True, hd=None):
+def refine_spans(text, ents, ref, span_filter: SpanFilter | None):
+    if span_filter is not None:
+        ents = span_filter.before_refine(text, ents)
+    ents = ref.refine(text, ents)
+    if span_filter is not None:
+        ents = span_filter.after_refine(text, ents)
+    return ents
+
+
+def score(docs, preds, ref, rx, use_neutral=True, hd=None, span_filter: SpanFilter | None = None):
     """文字coverage / 危険(cov<50%) / 完全見逃し / 1字以上漏れ（ラベル別）/ 過剰マスク字"""
     gold_c = cov_c = fp_c = 0
     tot, danger, miss, anyleak = Counter(), Counter(), Counter(), Counter()
     for d, raw in zip(docs, preds):
         t = d["text"]
-        ents = ref.refine(t, raw + rx.detect(t) + (hd.detect(t) if hd else []))
+        detected = raw + rx.detect(t) + (hd.detect(t) if hd else [])
+        ents = refine_spans(t, detected, ref, span_filter)
         pc, pc_ner = set(), set()
         for e in ents:
             pc.update(range(e.start, e.end))
@@ -105,15 +142,17 @@ def load_external():
 
 
 def main() -> None:
-    drive_dir()   # データフォルダが無ければ分かりやすく止める（import ではなく実行時に）
     ap = argparse.ArgumentParser()
     ap.add_argument("models", nargs="+", metavar="MODEL",
                     help="モデルフォルダのパスか Hugging Face Hub のリポジトリ ID（owner/name）。\"表示名=パス\" で表の名前を指定できる")
     ap.add_argument("--out", default=None)
     ap.add_argument("--skip-stress", action="store_true")
+    ap.add_argument("--no-span-filter", action="store_true", help="SpanFilter を無効にして評価する")
     ap.add_argument("--extra", action="append", default=[], metavar="NAME=PATH",
                     help="追加の評価セット（JSONL: text/entities[/neutral]）。盲検セットはこれで渡す")
     args = ap.parse_args()
+    drive_dir()
+    span_filter = None if args.no_span_filter else SpanFilter()
     lines = [f"# 統合評価 {dt.date.today().isoformat()}", ""]
 
     if not args.skip_stress:
@@ -136,9 +175,25 @@ def main() -> None:
         name, path = item.split("=", 1)
         external[name] = [json.loads(l) for l in open(path) if l.strip()]
 
+    sets = [("固定OOD 11ジャンル", ood_docs, True)]
+    sets += [(f"分布内 {n}", d, False) for n, d in splits.items()]
+    sets += [(f"外部 {n}", d, True) for n, d in external.items()]
+    scoring_sets = []
+    adjustments = []
+    for name, docs, use_neutral in sets:
+        docs, counts = adjust_department_gold(docs, span_filter)
+        scoring_sets.append((name, docs, use_neutral))
+        if counts is not None:
+            removed, trimmed = counts
+            adjustments.append(f"- {name}（部課名のみの除外 {removed} 件、末尾の部課名を削除 {trimmed} 件）")
+
     header = "| モデル | セット | 文書 | gold | 文字cov | 危険 | 完全見逃し | 1字以上漏れ | 過剰マスク字 | PERSON 危険/漏れ/総数 | ADDRESS 危険/漏れ/総数 |"
     sep = "|---|---|---|---|---|---|---|---|---|---|---|"
-    lines += ["## モデル評価（本番設定 = NER + 正規表現 + MorphologicalRefiner）", "", header, sep]
+    if span_filter is None:
+        heading = "## モデル評価（評価設定 = NER + 正規表現 + MorphologicalRefiner）"
+    else:
+        heading = "## モデル評価（本番設定 = NER + 正規表現 + SpanFilter + MorphologicalRefiner）"
+    lines += [heading, "", header, sep]
     for spec in args.models:
         # "表示名=パス" で名前を与えられる。パスだけなら outputs_ を外したフォルダ名にする
         # （フルパスを表に出すと Markdown が読めなくなる）
@@ -152,16 +207,17 @@ def main() -> None:
                 tag = base[len("outputs_"):] if base.startswith("outputs_") else base
         det, kind = build_detector(model_path(path), device="cpu")
         print(f"[detector] {tag}: {kind} ({type(det).__name__})", flush=True)
-        sets = [("固定OOD 11ジャンル", ood_docs, True)]
-        sets += [(f"分布内 {n}", d, False) for n, d in splits.items()]
-        sets += [(f"外部 {n}", d, True) for n, d in external.items()]
-        for name, docs, use_neutral in sets:
+        for name, docs, use_neutral in scoring_sets:
             preds = det.detect_batch([d["text"] for d in docs])
-            r = score(docs, preds, ref, rx, use_neutral, hd)
+            r = score(docs, preds, ref, rx, use_neutral, hd, span_filter=span_filter)
             p = r["by_label"].get("PERSON", (0, 0, 0, 0)); a = r["by_label"].get("ADDRESS", (0, 0, 0, 0))
             row = (f"| {tag} | {name} | {r['docs']} | {r['gold']} | {r['coverage']*100:.1f}% | {r['danger']} | {r['miss']} | "
                    f"{r['anyleak']} | {r['fp_chars']} | {p[0]}/{p[2]}/{p[3]} | {a[0]}/{a[2]}/{a[3]} |")
             lines.append(row); print(row, flush=True)
+    if adjustments:
+        notes = ["", "定型の部課名を正解から外して集計しました。", "", *adjustments]
+        lines.extend(notes)
+        print("\n".join(notes))
     text = "\n".join(lines) + "\n"
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:

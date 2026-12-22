@@ -23,6 +23,7 @@
       - type: handles               # HandleDetector
     refiner: span                   # span | morphological（auto: fugashi があれば fugashi、無ければ janome）| janome | fugashi | none
                                     # または {type: morphological, backend: fugashi}
+    span_filter: {keep_departments: true, drop_isolated_kana: true, merge_single_char: true, drop_currency_codes: true, drop_isolated_latin: true}  # none で無効
     enhancer: default               # default | none | {rules: {PERSON: [氏名]}, boost: 0.3}
     annotators:
       - type: identifiability
@@ -156,6 +157,21 @@ def _build_refiner(spec):
     raise ConfigurationError(f"unknown refiner {spec!r}")
 
 
+def _build_span_filter(spec):
+    from .span_filter import SpanFilter
+
+    if spec is None:
+        return SpanFilter()
+    if spec == "none":
+        return None
+    if not isinstance(spec, Mapping):
+        raise ConfigurationError("span_filter must be 'none' or a mapping")
+    try:
+        return SpanFilter(**spec)
+    except TypeError:
+        raise ConfigurationError("span_filter contains an unknown option") from None
+
+
 def _build_enhancer(spec):
     if spec in (None, "none", False):
         return None
@@ -222,6 +238,7 @@ def build_engine(config: Mapping[str, Any]) -> PrivacyEngine:
         detectors=dets,
         policy=_build_policy(config.get("policy")),
         refiner=_build_refiner(config.get("refiner")),
+        span_filter=_build_span_filter(config.get("span_filter")),
         enhancer=_build_enhancer(config.get("enhancer")),
         annotators=[_build_annotator(a, dets) for a in config.get("annotators") or []],
         on_detector_error=config.get("on_detector_error", "raise"),

@@ -36,6 +36,53 @@ def test_suffix_expansion(text, etype, detected, expected):
     assert expanded(text, [E(etype, text, detected)]) == [expected]
 
 
+@pytest.mark.parametrize("text,etype,detected,expected,expected_type", [
+    ("横浜地方裁判所で審理する。", "ORG", "横浜地", "横浜地方裁判所", "ORG"),
+    ("横浜地方裁判所の窓口。", "FACILITY", "横浜地方", "横浜地方裁判所", "ORG"),
+    ("大阪市役所で手続きする。", "LOCATION", "大阪市", "大阪市役所", "LOCATION"),
+    ("横浜地区の案内。", "ORG", "横浜地", "横浜地", "ORG"),
+    ("青空地域包括支援センターの案内。", "FACILITY", "青空地域包括支", "青空地域包括支", "FACILITY"),
+    ("横浜地方裁判所支部の案内。", "LOCATION", "横浜地方", "横浜地方裁判所", "ORG"),
+])
+def test_completes_only_the_remainder_of_a_partial_suffix(text, etype, detected, expected, expected_type):
+    ent = E(etype, text, detected)
+    (out,) = AffixExpander().expand(text, [ent])
+    assert out == E(expected_type, text, expected)
+
+
+def test_partial_suffix_lookback_does_not_count_digits():
+    text = "青空施設１２３４５別棟の案内。"
+    ent = E("ORG", text, "青空施設１２３４５")
+    assert expanded(text, [ent], suffixes=("施設１２３４５別棟",)) == ["青空施設１２３４５別棟"]
+
+
+@pytest.mark.parametrize("detected", ["横浜", "横浜地"])
+def test_absorbs_overlapping_or_touching_suffix_fragments(detected):
+    text = "横浜地方裁判所青空"
+    ents = [E("LOCATION", text, detected), E("ORG", text, "地方"), E("ORG", text, "青空")]
+    assert SpanRefiner().refine(text, ents) == [E("ORG", text, "横浜地方裁判所"), ents[-1]]
+
+
+def test_keeps_adjacent_spans_when_the_suffix_is_already_fully_detected():
+    text = "横浜地方裁判所"
+    ents = [E("LOCATION", text, "横浜"), E("ORG", text, "地方裁判所")]
+    assert AffixExpander().expand(text, ents) == ents
+
+
+@pytest.mark.parametrize("fragment_type,surface", [("CUSTOM", "方"), ("ORG", "方裁判所の窓口")])
+def test_partial_suffix_respects_span_boundaries(fragment_type, surface):
+    text = "横浜地方裁判所の窓口"
+    ents = [E("LOCATION", text, "横浜地"), E(fragment_type, text, surface)]
+    assert AffixExpander().expand(text, ents)[0] == ents[0]
+
+
+def test_completes_shorter_suffix_when_longer_match_crosses_a_boundary():
+    text = "青空本社ビル別館"
+    org = E("ORG", text, "青空本")
+    other = E("CUSTOM", text, "別館")
+    assert AffixExpander().expand(text, [org, other]) == [E("ORG", text, "青空本社ビル"), other]
+
+
 @pytest.mark.parametrize("text, detected, expected", [
     ("参加: 社会福祉法人ひだまり会相談員", "ひだまり会", "社会福祉法人ひだまり会"),
     ("紹介先：医療法人碧水会 ひなた丘温泉病院", "碧水会", "医療法人碧水会"),

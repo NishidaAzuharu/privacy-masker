@@ -1,9 +1,10 @@
 """盲検セットの詳細レポート: 出典グループ別・ジャンル別の coverage と、漏れた gold スパン／過剰マスクの一覧（分類用）。
 
 失敗例を Refiner 規則や学習データに直接使わないこと（docs/blind_eval_protocol.md §4）。分類して対策の種類を決めるための読み物。
+既定では SpanFilter を Refiner の前後に適用する。--no-span-filter で無効にできる。
 
 usage:
-  PYTHONPATH=. .venv/bin/python tools/blind_set_report.py <gold.jsonl> <model_dir または Hub ID> [...] [--out details.md]
+  PYTHONPATH=. .venv/bin/python tools/blind_set_report.py <gold.jsonl> <model_dir または Hub ID> [...] [--out details.md] [--no-span-filter]
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import eval_all as ea  # noqa: E402
 from privacy_masker.detectors import HandleDetector, RegexDetector, TransformersNerDetector  # noqa: E402
 from privacy_masker.refiner_janome import MorphologicalRefiner  # noqa: E402
+from privacy_masker.span_filter import SpanFilter  # noqa: E402
 
 NER = set(ea.LABELS)
 
@@ -35,12 +37,13 @@ def ctx(text: str, s: int, e: int, w: int = 14) -> str:
     return (text[max(0, s - w):s] + "｟" + text[s:e] + "｠" + text[e:e + w]).replace("\n", "⏎").replace("\r", "")
 
 
-def analyze(docs, preds, ref, rx, hd):
+def analyze(docs, preds, ref, rx, hd, span_filter: SpanFilter | None = None):
     per_group = defaultdict(lambda: Counter())
     leaks, fps = [], []
     for d, raw in zip(docs, preds):
         t = d["text"]
-        ents = ref.refine(t, raw + rx.detect(t) + hd.detect(t))
+        detected = raw + rx.detect(t) + hd.detect(t)
+        ents = ea.refine_spans(t, detected, ref, span_filter)
         pc = set(); pc_ner = set()
         for e in ents:
             pc.update(range(e.start, e.end))
@@ -75,14 +78,22 @@ def analyze(docs, preds, ref, rx, hd):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("gold"); ap.add_argument("models", nargs="+"); ap.add_argument("--out", default=None)
+    ap.add_argument("--no-span-filter", action="store_true", help="SpanFilter を無効にして評価する")
     args = ap.parse_args()
+    span_filter = None if args.no_span_filter else SpanFilter()
     docs = [json.loads(l) for l in open(args.gold, encoding="utf-8") if l.strip()]
+    docs, counts = ea.adjust_department_gold(docs, span_filter)
     ref = MorphologicalRefiner(); rx = RegexDetector.default_ja(); hd = HandleDetector()
-    out = [f"# 盲検セット詳細 {os.path.basename(args.gold)}（{len(docs)} 文書）", ""]
+    heading = f"# 盲検セット詳細 {os.path.basename(args.gold)}（{len(docs)} 文書）"
+    out = [heading, ""]
+    if counts is not None:
+        removed, trimmed = counts
+        out = [heading + "（定型の部課名を正解から除外）", "",
+               f"部課名のみの除外 {removed} 件、末尾の部課名を削除 {trimmed} 件。", ""]
     for tag in args.models:
         det = TransformersNerDetector(model=ea.model_path(tag), device="cpu")
         preds = det.detect_batch([d["text"] for d in docs])
-        per_group, leaks, fps = analyze(docs, preds, ref, rx, hd)
+        per_group, leaks, fps = analyze(docs, preds, ref, rx, hd, span_filter=span_filter)
         out += [f"## {tag}", "", "| グループ | 文書 | gold | 文字cov | 危険 | 完全見逃し | 1字以上漏れ | 過剰マスク字 |", "|---|---|---|---|---|---|---|---|"]
         for grp in sorted(per_group):
             g = per_group[grp]

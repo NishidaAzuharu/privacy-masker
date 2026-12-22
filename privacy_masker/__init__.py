@@ -10,6 +10,7 @@ from .policy import Policy
 from .refiner import SpanRefiner
 from .refiner_janome import MorphologicalRefiner
 from .resolver import EntityResolver
+from .span_filter import SpanFilter
 from .types import Entity, ExplainedEntity, RestoreResult, TransformedEntity, TransformResult
 
 __version__ = "0.15.0"
@@ -20,6 +21,7 @@ __all__ = [
     "Policy",
     "EntityResolver",
     "SpanRefiner",
+    "SpanFilter",
     "MorphologicalRefiner",
     "IdentifiabilityAnnotator",
     "PublicKnowledge",

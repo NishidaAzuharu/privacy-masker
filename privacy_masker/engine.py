@@ -19,6 +19,7 @@ from .refiner import SpanRefiner
 from .resolver import EntityResolver
 from .scopes import DocumentContext, StoreContext
 from .secrets_types import SecretBytes
+from .span_filter import SpanFilter
 from .stores import MemoryStore
 from .stores.base import PseudonymStore
 from .types import Entity, ExplainedEntity, RestoreResult, TransformedEntity, TransformResult
@@ -66,6 +67,31 @@ class _Options:
             return surface in self.allow_list
         return any(r.fullmatch(surface) for r in self._allow_res)
 _DEFAULT_REFINER = SpanRefiner()  # 既定で有効。無効化は PrivacyEngine(refiner=None)
+_DEFAULT_SPAN_FILTER = SpanFilter()
+
+
+@dataclasses.dataclass
+class _DetectionTrace:
+    """説明用のスパンと、フィルタで消えた検出の件数。"""
+
+    kept: list[Entity]
+    merged: tuple[Entity, ...] = ()
+    trimmed: tuple[Entity, ...] = ()
+    dropped: int = 0
+
+    def record_before(self, filtered: list[Entity]) -> None:
+        originals = {id(e) for e in self.kept}
+        remaining = {id(e) for e in filtered}
+        self.merged = tuple(e for e in filtered if id(e) not in originals)
+        self.dropped = sum(
+            id(e) not in remaining and not any(m.start <= e.start and e.end <= m.end for m in self.merged)
+            for e in self.kept
+        )
+
+    def record_after(self, refined: list[Entity], filtered: list[Entity]) -> None:
+        originals = {id(e) for e in refined}
+        self.trimmed = tuple(e for e in filtered if id(e) not in originals)
+        self.dropped += len(refined) - len(filtered)
 
 
 class PrivacyEngine:
@@ -80,6 +106,7 @@ class PrivacyEngine:
         crypto: CryptoProvider | None = None,
         resolver: EntityResolver | None = None,
         refiner: SpanRefiner | None = _DEFAULT_REFINER,
+        span_filter: SpanFilter | None = _DEFAULT_SPAN_FILTER,
         annotators: Sequence[Annotator] = (),
         on_detector_error: str = "raise",
         enhancer: ContextEnhancer | None = None,
@@ -101,6 +128,7 @@ class PrivacyEngine:
         self.crypto = crypto
         self.resolver = resolver if resolver is not None else EntityResolver()
         self.refiner = refiner
+        self.span_filter = span_filter
         # Annotator（識別性ベース匿名化）: resolve後・Policy前に型をサブタイプへ書き換える。
         # 既定は空 = 従来どおり全エンティティが Policy に渡る（strict 相当）
         self.annotators = list(annotators)
@@ -160,12 +188,14 @@ class PrivacyEngine:
         allow_list_match: str | None = None,
         deny_list: Mapping[str, str] | Iterable[str] | None = None,
     ) -> list[ExplainedEntity]:
-        """detect() と同じ最終エンティティに、判定の経緯（検出器・スコア・Refiner・重複解決・Annotator）を付けて返す。
+        """detect() と同じ最終エンティティに、判定の経緯を付けて返す。
+        完全に除外した検出は文書全体の件数で示す。
         原文の文字は含めない。"""
         opts = self._options(entities, score_threshold, allow_list, allow_list_match, deny_list)
         raw, _ = self._run_detectors(text)
-        final, kept = self._finalize(text, raw, opts)
-        return [ExplainedEntity(e, self._explain(text, e, kept, {})) for e in final]
+        final, trace = self._finalize(text, raw, opts, explain=True)
+        assert trace is not None
+        return [ExplainedEntity(e, self._explain(e, trace)) for e in final]
 
     def _options(self, entities, score_threshold, allow_list, allow_list_match, deny_list) -> _Options:
         d = self._defaults
@@ -179,14 +209,27 @@ class PrivacyEngine:
             d.deny_list if deny_list is None else deny_list,
         )
 
-    def _finalize(self, text: str, raw: list[Entity], opts: _Options) -> tuple[list[Entity], list[Entity]]:
-        """raw 検出 → スコア閾値・型フィルタ → Refiner → deny list 追加 → allow list 除外 → 重複解決 → Annotator。
-        (最終エンティティ, 閾値・型フィルタ後の検出) を返す（後者は explain 用）。"""
+    def _finalize(
+        self, text: str, raw: list[Entity], opts: _Options, *, explain: bool = False,
+    ) -> tuple[list[Entity], _DetectionTrace | None]:
+        """スコア閾値・型フィルタ → SpanFilter / Refiner → deny list → allow list → 重複解決 → Annotator。"""
         if self.enhancer is not None:
             raw = self.enhancer.enhance(text, raw)
         kept = [e for e in raw if e.score >= opts.threshold_for(e.entity_type)
                 and (opts.entities is None or e.entity_type in opts.entities)]
-        ents = self.refiner.refine(text, kept) if self.refiner is not None else list(kept)
+        trace = _DetectionTrace(kept) if explain else None
+        ents = kept
+        if self.span_filter is not None:
+            ents = self.span_filter.before_refine(text, ents)
+            if trace is not None:
+                trace.record_before(ents)
+        ents = self.refiner.refine(text, ents) if self.refiner is not None else list(ents)
+        if self.span_filter is not None:
+            # 部署を削る前の表層が許可済みなら、その検出を除外する。
+            refined = [e for e in ents if not opts.allowed(text[e.start:e.end])] if opts.allow_list else ents
+            ents = self.span_filter.after_refine(text, refined)
+            if trace is not None:
+                trace.record_after(refined, ents)
         for term, etype in opts.deny_list.items():
             if opts.entities is not None and etype not in opts.entities:
                 continue
@@ -199,12 +242,12 @@ class PrivacyEngine:
         resolved = self.resolver.resolve(ents)
         if opts.allow_list:   # deny_list で足した項が Refiner 後に残るように、allow は resolve 後にも適用
             resolved = [e for e in resolved if not opts.allowed(text[e.start:e.end])]
-        return self._annotate(text, resolved), kept
+        return self._annotate(text, resolved), trace
 
     @staticmethod
-    def _explain(text: str, final: Entity, raw_kept: list[Entity], resolved_types: dict) -> str:
-        """1 エンティティの経緯。原文の文字列は含めない（位置と型・スコア・検出器名のみ）。"""
-        overl = [r for r in raw_kept if r.start < final.end and r.end > final.start]
+    def _explain(final: Entity, trace: _DetectionTrace) -> str:
+        """1 エンティティの経緯。原文の文字列は含めない。"""
+        overl = [r for r in trace.kept if r.start < final.end and r.end > final.start]
         base_type = final.entity_type[:-len(_PUBLIC_SUFFIX)] if final.entity_type.endswith(_PUBLIC_SUFFIX) else final.entity_type
         same = [r for r in overl if r.entity_type == base_type]
         parts = []
@@ -217,6 +260,12 @@ class PrivacyEngine:
                 parts.append(f"refined {best.start}-{best.end}→{final.start}-{final.end}")
         else:
             parts.append(f"detector={final.source or '?'}({final.score:.2f})")
+        if final.source != "deny_list":
+            for action, changes in (("merged", trace.merged), ("trimmed", trace.trimmed)):
+                if any(e.start < final.end and final.start < e.end for e in changes):
+                    parts.append(f"span_filter {action}")
+        if trace.dropped:
+            parts.append(f"span_filter dropped={trace.dropped} (document)")
         others = sorted({r.entity_type for r in overl if r.entity_type != base_type})
         if others:
             parts.append("resolved over " + ",".join(others))
@@ -291,10 +340,10 @@ class PrivacyEngine:
             return TransformResult(text=text, entities=(), scope_id=scope_id)
         opts = self._options(entities, score_threshold, allow_list, allow_list_match, deny_list)
         raw, failed = self._run_detectors(text)
-        resolved, kept = self._finalize(text, raw, opts)
+        resolved, trace = self._finalize(text, raw, opts, explain=explain)
         ctx = self._make_context(scope_id, text)
         try:
-            return self._apply(text, resolved, ctx, scope_id, failed, kept if explain else None)
+            return self._apply(text, resolved, ctx, scope_id, failed, trace)
         finally:
             # _apply() が operator の例外（StoreError・ConfigurationError 等）で
             # 途中終了しても、文書全文のメモ（SurrogateFilter._text_cache）を必ず捨てる
@@ -314,7 +363,7 @@ class PrivacyEngine:
 
     def _apply(
         self, text: str, resolved: list[Entity], ctx, scope_id: str | None,
-        failed: tuple[str, ...], raw_kept: list[Entity] | None = None,
+        failed: tuple[str, ...], trace: _DetectionTrace | None = None,
     ) -> TransformResult:
         out = text
         transformed: list[TransformedEntity] = []
@@ -323,8 +372,8 @@ class PrivacyEngine:
             replacement = op.apply(text[e.start : e.end], e, ctx)
             out = out[: e.start] + replacement + out[e.end :]
             explanation = None
-            if raw_kept is not None:
-                explanation = self._explain(text, e, raw_kept, {}) + f"; operator={op.name}"
+            if trace is not None:
+                explanation = self._explain(e, trace) + f"; operator={op.name}"
             transformed.append(
                 TransformedEntity(
                     entity_type=e.entity_type,
@@ -425,10 +474,10 @@ class PrivacyEngine:
                 if not text.strip():
                     out.append(TransformResult(text=text, entities=(), scope_id=scope_id))
                     continue
-                resolved, kept = self._finalize(text, per_text_entities[i], opts)
+                resolved, trace = self._finalize(text, per_text_entities[i], opts, explain=explain)
                 ctx = shared_ctx if shared_ctx is not None else self._make_context(None, text)
                 ctx.text = text          # StoreContext を共有するときも文書ごとの全文を持たせる
-                out.append(self._apply(text, resolved, ctx, scope_id, tuple(per_text_failed[i]), kept if explain else None))
+                out.append(self._apply(text, resolved, ctx, scope_id, tuple(per_text_failed[i]), trace))
             return out
         finally:
             # ある文書の operator が例外を送出しても（例: Surrogate が候補を出し尽くして

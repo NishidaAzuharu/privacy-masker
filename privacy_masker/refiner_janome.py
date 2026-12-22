@@ -35,6 +35,7 @@ import dataclasses
 import re
 from typing import Iterable, Sequence
 
+from .refiner import _DEFAULT_HONORIFICS, _trim_partial_honorific
 from .types import Entity
 
 # スパン端から削ってよい付属語の品詞プレフィックス（全type）
@@ -46,7 +47,8 @@ _INNER_SPACE_RE = re.compile(r"\S[ \u3000]\S")
 
 def _is_hira(ch: str) -> bool:
     return "ぁ" <= ch <= "ゟ" or ch == "ー"
-_DEFAULT_HONORIFICS_JA = ("さん", "さま", "様", "氏", "くん", "ちゃん", "君", "殿")
+
+
 # 語境界スナップで人名の末尾に取り込まない助詞。辞書が名前の最後の字とまとめて 1 語にした場合に使う
 _SNAP_PARTICLES_JA = ("が", "は", "を", "に", "の", "と", "も", "で", "へ", "や", "か", "から", "より", "まで")
 # 名前の直後に来る肩書き・呼称・場所語。「田中は先生」のように助詞の直後には来ないので、
@@ -172,7 +174,7 @@ class MorphologicalRefiner:
         s_new = morphemes[ms][0]
         e_new = morphemes[me][1]
         # 名前と敬称が同じ形態素でも、NERが敬称の直前で切っていれば末尾は広げない。
-        # 既に含まれた文字は削らず、追加部分が敬称と完全一致するときだけ抑止する。
+        # 敬称が複数の形態素に分かれていても、追加部分がその先頭と一致すれば拡張を抑止する。
         # 元スパンが空白を除いて1文字の断片なら、従来どおり語全体へ広げる安全側にする。
         # 名前の最後の字と助詞が同じ形態素の場合も同じ扱いにする（下のコメント）。
         if (ent.entity_type in self.honorific_types and e_new > ent.end
@@ -182,7 +184,7 @@ class MorphologicalRefiner:
             # 追加部分が助詞と完全一致し、スパンの最後の字がひらがなでないときも広げない。
             # ひらがなで終わるスパンは、名前の途中で切れた検出（はる|か、ゆき|の）と区別できないので
             # 従来どおり広げる（実モデルで、この補完が効く文が多いことを確認済み）
-            if added in _DEFAULT_HONORIFICS_JA or (
+            if any(h.startswith(added) and text.startswith(h, ent.end) for h in _DEFAULT_HONORIFICS) or (
                     added in _SNAP_PARTICLES_JA and not "ぁ" <= text[ent.end - 1] <= "ゟ"):
                 e_new = ent.end
         if ms != me:
@@ -260,7 +262,7 @@ class MorphologicalRefiner:
                 return True
             if entity_type not in self.honorific_types:
                 return False
-            return (text[nxt[0]:nxt[1]] in _DEFAULT_HONORIFICS_JA
+            return (text[nxt[0]:nxt[1]] in _DEFAULT_HONORIFICS
                     or text.startswith(_TITLES_AFTER_NAME, pos_after))
 
         def _anchor_ok(anchor_char, anchor_morpheme):
@@ -367,6 +369,12 @@ class MorphologicalRefiner:
                 # 捨てるとPIIが平文で漏れるため。v0.6レビューで実証されたCritical）
                 out.append(ent if (s, e) == (ent.start, ent.end)
                            else dataclasses.replace(ent, start=s, end=e))
+        # スナップと品詞によるトリムを終えた境界で、敬称の途中までの巻き込みを補正する。
+        for i, ent in enumerate(out):
+            if ent.entity_type in self.honorific_types:
+                end = _trim_partial_honorific(text, ent.start, ent.end, _DEFAULT_HONORIFICS)
+                if end != ent.end:
+                    out[i] = dataclasses.replace(ent, end=end)
         if self.snap_boundaries:
             out = self._merge_same_type_overlaps(out)
         if self.expand_affixes:

@@ -84,6 +84,43 @@ def test_honorific_snap_boundaries(backend_refiner, text, entity_type, end, expe
         (0, expected_end, entity_type)]
 
 
+@pytest.mark.parametrize("text,surface,entity_type,expected", [
+    ("ゆうきくんのお母さんから電話がありました。", "ゆうきく", "PERSON", "ゆうき"),
+    ("田中さんが", "田中さ", "PERSON", "田中"),
+    ("花子ちゃんと", "花子ちゃ", "PERSON", "花子"),
+    ("ゆうきくらぶ", "ゆうきく", "PERSON", "ゆうきくらぶ"),
+    ("ゆうきくんのお母さんから電話がありました。", "ゆうきく", "ORG", "ゆうきく"),
+])
+def test_trims_partial_honorific_after_snap(backend_refiner, text, surface, entity_type, expected):
+    assert spans(backend_refiner, text, [E(entity_type, 0, len(surface))]) == [
+        (0, len(expected), entity_type)]
+
+
+@pytest.mark.parametrize("honorific", ["さん", "ちゃん", "さま", "くん"])
+def test_engine_snap_keeps_honorific_after_hiragana_name(backend_refiner, honorific):
+    text = f"ゆうき{honorific}のお母さんから電話がありました。"
+    ent = E("PERSON", 0, 3)
+    engine = PrivacyEngine(detectors=[FakeDetector([ent])], refiner=backend_refiner)
+    assert engine.detect(text) == [ent]
+
+
+def test_engine_drops_department_title_after_snap(backend_refiner):
+    text = "営業部長の佐藤です。"
+    detector = FakeDetector([E("ORG", 0, 3)])
+    engine = PrivacyEngine(detectors=[detector], refiner=backend_refiner)
+    assert engine.detect(text) == []
+    unfiltered = PrivacyEngine(detectors=[detector], refiner=backend_refiner, span_filter=None)
+    assert unfiltered.detect(text) == [E("ORG", 0, 4)]
+
+
+def test_engine_drops_kana_before_morphological_snap(backend_refiner):
+    text = "お客様センターから連絡がありました。"
+    start = text.index("セ")
+    detector = FakeDetector([E("FACILITY", start, start + 1)])
+    engine = PrivacyEngine(detectors=[detector], refiner=backend_refiner)
+    assert engine.detect(text) == []
+
+
 @pytest.mark.parametrize("text,end", [
     # 辞書が名前の最後の字と助詞を 1 語にする組（平が・平に・真に・実は・良から）
     ("大谷翔平が今季30号を放った。", 4),

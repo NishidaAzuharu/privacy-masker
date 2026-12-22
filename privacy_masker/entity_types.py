@@ -22,3 +22,5 @@ URL = "URL"
 MAC_ADDRESS = "MAC_ADDRESS"
 AGE = "AGE"
 USERNAME = "USERNAME"                      # HandleDetector
+
+_NER_TYPES = frozenset((PERSON, ADDRESS, ORG, "FACILITY", LOCATION))

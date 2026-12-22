@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -173,12 +174,16 @@ def _write_role_head(model_dir, head_dir, *, head_type="linear", metadata=None):
     return cfg
 
 
-def test_card_without_role_head_is_byte_identical_to_original_template():
+def test_card_without_role_head_removes_section_cleanly():
     template = Path(pub.DEFAULT_TEMPLATE).read_text(encoding="utf-8")
     keys = ("repo_id", "license", "version", "date", "base_revision", "sha_table")
-    unchanged = pub.render_model_card(template, {key: "$" + key for key in keys})
-    # 役割ヘッド節の追加前のテンプレート全文。空行も含めて互換性を検査する。
-    assert hashlib.sha256(unchanged.encode()).hexdigest() == "ccef1040206b2af13b28b9118e3c6f5f518edeb396063e939b5400c2ace000f6"
+    card = pub.render_model_card(template, {key: "$" + key for key in keys})
+    assert "person_role_head:" not in card
+    assert re.search(r"(?m)^(?:[^\S\n]*\n){3}", card) is None
+    # 0.16.0 のテンプレートで役割ヘッド節を外した全文。
+    assert hashlib.sha256(card.encode("utf-8")).hexdigest() == (
+        "fb52629c9d153436cacce12f4aa907c5dbe41d9f2c7bc0d6fafbdac630434179"
+    )
 
 
 @pytest.mark.parametrize("head_type", ["linear", "mlp"])

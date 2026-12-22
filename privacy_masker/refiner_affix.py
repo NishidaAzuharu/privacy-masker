@@ -18,6 +18,7 @@ import dataclasses
 import re
 from typing import Iterable, Sequence
 
+from .entity_types import _NER_TYPES
 from .types import Entity
 
 # 種別語尾（右側）。長いものから照合する。複合語尾（本社ビル別館）は 1 回で、
@@ -121,7 +122,18 @@ _AFFIX_GAP_CHARS = " 　"  # 法人格と名称の間の空白 1 個を許容
 _PHONE_CONTINUATION_RE = re.compile(r"[-－‐‑–—―−ー][0-9０-９]")
 _TAIL_UNIT_RE = re.compile(r"(?:号室|号|番地|番)$")
 _DIGIT_RE = re.compile(r"[0-9０-９]")
+_SUFFIX_TYPES = dict.fromkeys(("地方裁判所", "家庭裁判所", "高等裁判所", "簡易裁判所", "裁判所"), "ORG")
+_PARTIAL_SUFFIX_LOOKBACK = 4
 DEFAULT_MAX_TAIL_DIGITS = 8
+
+
+def _index_suffixes(suffixes: Sequence[str]) -> dict[str, list[str]]:
+    """語尾を先頭の文字で引けるようにする。"""
+    by_initial: dict[str, list[str]] = {}
+    for suffix in suffixes:
+        if suffix:
+            by_initial.setdefault(suffix[0], []).append(suffix)
+    return by_initial
 
 
 class AffixExpander:
@@ -146,6 +158,8 @@ class AffixExpander:
     ) -> None:
         self.suffixes = tuple(sorted(set(suffixes), key=len, reverse=True))
         self.location_suffixes = tuple(sorted(set(location_suffixes), key=len, reverse=True))
+        self._suffixes_by_initial = _index_suffixes(self.suffixes)
+        self._location_suffixes_by_initial = _index_suffixes(self.location_suffixes)
         self.numeric_suffix_types = frozenset(numeric_suffix_types)
         if max_tail_digits < 1:
             raise ValueError("max_tail_digits must be >= 1")
@@ -236,6 +250,43 @@ class AffixExpander:
             del active[i]
         return best_end
 
+    def _complete_partial_suffix(
+        self, text: str, i: int, s: int, e: int, right_limit: int, budget: int,
+        by_initial: dict[str, list[str]], active: dict[int, Entity],
+    ) -> tuple[int, str] | None:
+        """種別語尾の残りを補い、語尾の内側に収まる検出断片を吸収する。"""
+        if budget <= 0 or e >= len(text):
+            return None
+
+        candidates: list[tuple[int, str]] = []
+        count = 0
+        for k in range(e, s - 1, -1):
+            if k < e and not _DIGIT_RE.fullmatch(text[k]):
+                count += 1
+                if count > _PARTIAL_SUFFIX_LOOKBACK:
+                    break
+            for suffix in by_initial.get(text[k], ()):
+                new_end = k + len(suffix)
+                if e < new_end <= e + budget and (k < e or new_end > right_limit) and text.startswith(suffix, k):
+                    candidates.append((k, suffix))
+        for start, suffix in sorted(candidates, key=lambda item: len(item[1]), reverse=True):
+            new_end = start + len(suffix)
+            fragments = []
+            for j, other in active.items():
+                if j <= i or other.end <= start or new_end <= other.start:
+                    continue
+                if start == e == other.start and other.end == new_end:
+                    break  # 語尾全体が検出済みなら、その境界を守る。
+                if other.entity_type in _NER_TYPES and start <= other.start and other.end <= new_end:
+                    fragments.append(j)
+                elif e < other.end:
+                    break  # 追加範囲に重なる検出を部分的に吸収しない。
+            else:
+                for j in fragments:
+                    del active[j]
+                return new_end, suffix
+        return None
+
     def _expand_one(self, text: str, i: int, active: dict[int, Entity], previous_end: int) -> Entity:
         ent = active[i]
         etype = ent.entity_type
@@ -247,31 +298,41 @@ class AffixExpander:
         right_limit = min((x.start for j, x in active.items() if j != i and x.start >= e), default=len(text))
         budget = self.max_added_chars
         legal_added = False
+        suffix_completed = False
         # 地名には企業の種別語尾を付けない（鳥取市|支社 は別の実体）。数字付き語尾は指定した型だけ
-        suffixes = self.location_suffixes if etype == "LOCATION" else self.suffixes
+        by_initial = self._location_suffixes_by_initial if etype == "LOCATION" else self._suffixes_by_initial
         numeric_patterns = self._suffix_patterns if etype in self.numeric_suffix_types else ()
         for _ in range(self.max_steps if etype in self.types else 0):
             grew = False
             # 右: 法人格の語尾、そのほかの種別語尾
             # 左から処理済みのスパンが e を越えていれば追加範囲に重なる。
-            if etype in self.legal_suffix_types and previous_end <= e:
+            if not suffix_completed and etype in self.legal_suffix_types and previous_end <= e:
                 legal_end = self._expand_legal_suffix(text, s, e, budget, active)
                 if legal_end > e:
                     budget -= legal_end - e
                     e = legal_end
                     right_limit = min((x.start for x in active.values() if x.start >= e), default=len(text))
                     legal_added = grew = True
-            if not grew:
-                for suf in suffixes:
+            if not suffix_completed and not grew and previous_end <= e:
+                completed = self._complete_partial_suffix(text, i, s, e, right_limit, budget, by_initial, active)
+                if completed is not None:
+                    new_end, suffix = completed
+                    budget -= new_end - e
+                    e = new_end
+                    etype = _SUFFIX_TYPES.get(suffix, etype)
+                    suffix_completed = grew = True
+            if not suffix_completed and not grew and e < len(text):
+                for suf in by_initial.get(text[e], ()):
                     n = len(suf)
                     if n <= budget and e + n <= right_limit and text.startswith(suf, e):
                         e += n
                         budget -= n
+                        etype = _SUFFIX_TYPES.get(suf, etype)
                         grew = True
                         break
                 else:
                     if (budget >= 1 and e < right_limit and text[e] in self.admin_suffix_chars
-                            and text[e - 1] not in self.admin_suffix_chars):
+                            and text[e - 1] not in self.admin_suffix_chars and text[e - 1:e + 1] != "地区"):
                         e += 1
                         budget -= 1
                         grew = True
@@ -301,11 +362,12 @@ class AffixExpander:
                     break
             if not grew:
                 break
-        if etype in self.address_types:
+        if etype in self.address_types and not suffix_completed:
             e = self._expand_address_tail(text, etype, s, e, right_limit,
                                           budget if legal_added else self.max_added_chars)
-        result = ent if (s, e) == (ent.start, ent.end) else dataclasses.replace(ent, start=s, end=e)
-        if legal_added:
+        result = (ent if (s, e) == (ent.start, ent.end)
+                  else dataclasses.replace(ent, start=s, end=e, entity_type=etype))
+        if legal_added or suffix_completed:
             # 後続の補正では、吸収後のスパンを境界として使う。
             active[i] = result
         return result

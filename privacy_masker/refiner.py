@@ -41,6 +41,18 @@ def _all_hiragana(s: str) -> bool:
     return bool(s) and all(_is_hiragana(ch) or ch == "ー" for ch in s)
 
 
+def _trim_partial_honorific(text: str, s: int, e: int, honorifics: Sequence[str]) -> int:
+    # 敬称の続きが「ん」・小書き仮名なら、途中まで巻き込んだ部分を削る。
+    # 「さ|ま」は名前の末尾と次の語の先頭にもなり得るため削らない。
+    for h in sorted(honorifics, key=len, reverse=True):
+        for k in range(1, len(h)):
+            if (h[k] in "んぁぃぅぇぉゃゅょっ" and e - k > s
+                    and text[e - k:e] == h[:k] and text.startswith(h[k:], e)
+                    and sum(not ch.isspace() for ch in text[s:e - k]) >= 2):
+                return e - k
+    return e
+
+
 class SpanRefiner:
     """スパン端の空白・敬称・助詞を削る。PrivacyEngineが検出直後に適用する。
 
@@ -134,19 +146,11 @@ class SpanRefiner:
                         changed = True
                         break
                 if partial_honorific_budget:
-                    # 敬称の続きが「ん」・小書き仮名なら、途中まで巻き込んだ部分を削る。
-                    # 「さ|ま」は名前の末尾と次の語の先頭にもなり得るため削らない。
-                    for h in sorted(self.honorifics, key=len, reverse=True):
-                        for k in range(1, len(h)):
-                            if (h[k] in "んぁぃぅぇぉゃゅょっ" and e - k > s
-                                    and text[e - k:e] == h[:k] and text.startswith(h[k:], e)
-                                    and sum(not ch.isspace() for ch in text[s:e - k]) >= 2):
-                                e -= k
-                                partial_honorific_budget -= 1
-                                changed = True
-                                break
-                        if not partial_honorific_budget:
-                            break
+                    trimmed_end = _trim_partial_honorific(text, s, e, self.honorifics)
+                    if trimmed_end != e:
+                        e = trimmed_end
+                        partial_honorific_budget -= 1
+                        changed = True
             if fw_budget and self.function_words:
                 for fw in self.function_words:
                     if (e - s > len(fw) and text.startswith(fw, e - len(fw))
