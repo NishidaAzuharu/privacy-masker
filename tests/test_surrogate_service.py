@@ -43,7 +43,7 @@ def test_service_does_not_invent_an_industry(script):
             assert all('ァ' <= c <= 'ヶ' or c == 'ー' for c in out)
 
 
-# Frozen on f4c96a6 before changing the generator or packaged denylist.
+# Frozen on v0.13.0 before changing the generator or packaged denylist.
 ORG_INPUTS = (
     '株式会社青葉電機', 'アオバシステムズ株式会社', '東雲信用金庫', '若葉商店',
     '株式会社青葉建設', '若葉運輸', '医療法人伊織会', '学校法人若葉学園',

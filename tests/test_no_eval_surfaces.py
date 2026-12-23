@@ -18,7 +18,7 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCAN_DIRS = (("tests", (".py", ".json")), ("privacy_masker", (".py", ".json")), ("docs", (".md",)), ("examples", (".py",)))
 # 配布物として読まれる文書も対象にする
-SCAN_FILES = ("README.md", "CHANGELOG.md", "pyproject.toml")
+SCAN_FILES = ("README.md", "README.ja.md", "CHANGELOG.md", "pyproject.toml")
 # 同梱の禁止リストはハッシュ列の .pmk（平文を持たない）。拡張子の絞り込みで既に対象外だが明示しておく
 EXCLUDED = (os.path.join(ROOT, "privacy_masker", "data", "surrogate_denylist.pmk"), os.path.abspath(__file__))
 

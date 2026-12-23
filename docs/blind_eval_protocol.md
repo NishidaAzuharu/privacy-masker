@@ -42,7 +42,7 @@
    本文が原文と一致すること・タグの整合を検査し、`blind_eval_v1.jsonl` と SHA-256 付き manifest を出す。以後この 2 ファイルは変更しない。
 5. 評価は 1 回: `PYTHONPATH=. .venv/bin/python tools/eval_all.py <モデルフォルダ> --extra blind=blind_set/blind_eval_v1.jsonl --skip-stress`
    （`<モデルフォルダ>` は本番モデル。Hub の `az225/privacy-masker-ja-pii-ner-30m` をダウンロードしたもの、またはローカルのモデルフォルダ）。
-   `eval_all.py` は固定 OOD・分布内・外部評価のデータ（配布していない）も読むので、盲検セットだけで評価するなら README「評価」節の
+   `eval_all.py` は固定 OOD・分布内・外部評価のデータ（配布していない）も読むので、盲検セットだけで評価するなら README.ja.md「評価」節の
    `privacy_masker.evaluation.evaluate(load_jsonl("blind_set/blind_eval_v1.jsonl"), engine)` を使う（同じ指標が出る）。
 
 ## 4. 合否の見方

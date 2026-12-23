@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **README を英語に**: `README.md` を英語版にし、日本語版を `README.ja.md` に移した。sdist にも両方を含める。動作の変更はない。
+
 ## 0.16.0 - 2026-12-23
 
 - **配布モデルの重みを更新**: Hugging Face Hub の `az225/privacy-masker-ja-pii-ner-30m` の重みを差し替えた（日本語版 Wikipedia の段落をラベルなしで加えた学習と、8 回の学習の重みの平均）。

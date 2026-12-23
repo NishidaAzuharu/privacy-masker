@@ -52,6 +52,7 @@ packages = ["privacy_masker"]
 include = [
     "privacy_masker/",
     "README.md",
+    "README.ja.md",
     "CHANGELOG.md",
     "LICENSE",
 ]
